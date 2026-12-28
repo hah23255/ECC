@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
-const { acquireSettingsLock } = require('../../scripts/lib/install/claude-settings-lock');
+const { acquireSettingsLock, getSettingsLockIdentity, sameFileIdentity } = require('../../scripts/lib/install/claude-settings-lock');
 
 async function owner(root, settingsPath) {
   const child = spawn(process.execPath, [
@@ -46,10 +46,21 @@ async function withOwner(callback) {
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
-function withSettingsFile(callback) {
+async function withSettingsFile(callback) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ecc-settings-fault-'));
-  try { callback(root, path.join(root, 'settings.json')); }
+  try { await callback(root, path.join(root, 'settings.json')); }
   finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+async function withLinkError(code, callback) {
+  const originalLink = fs.linkSync;
+  let attempts = 0;
+  fs.linkSync = () => {
+    attempts++;
+    throw Object.assign(new Error(code + ': link refused'), { code });
+  };
+  try { await callback(); }
+  finally { fs.linkSync = originalLink; }
+  assert.ok(attempts > 0, 'link() was attempted first');
 }
 const cases = [
   ['default contention is fail-fast; optional timeout is bounded and leaves owner intact', () => withOwner((_root, file) => {
@@ -110,6 +121,52 @@ const cases = [
       assert.strictEqual(attempts, 1);
     } finally { fs.linkSync = originalLink; }
   })],
+  ...['EACCES', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].map(code => [
+    `lock is created directly and stays exclusive when link() fails with ${code}`,
+    () => withSettingsFile((root, file) => withLinkError(code, () => {
+      const lock = file + '.ecc.lock';
+      const release = acquireSettingsLock(file);
+      const before = fs.readFileSync(lock, 'utf8');
+      const metadata = JSON.parse(before);
+      assert.deepStrictEqual(Object.keys(metadata), ['pid', 'startedAt', 'token']);
+      assert.strictEqual(metadata.pid, process.pid);
+      assert.ok(sameFileIdentity(fs.lstatSync(lock, { bigint: true }), getSettingsLockIdentity(release)));
+      assert.throws(() => acquireSettingsLock(file), /Another ECC process/);
+      assert.strictEqual(fs.readFileSync(lock, 'utf8'), before);
+      assert.deepStrictEqual(fs.readdirSync(root), ['settings.json.ecc.lock']);
+      release();
+      assert.deepStrictEqual(fs.readdirSync(root), []);
+    })),
+  ]),
+  ['without link(), a live owner in another process is respected and a killed one is recovered', () => withOwner((_root, file, child) => withLinkError('EACCES', async () => {
+    const lock = file + '.ecc.lock';
+    const before = fs.readFileSync(lock, 'utf8');
+    assert.throws(() => acquireSettingsLock(file), /Another ECC process/);
+    assert.strictEqual(fs.readFileSync(lock, 'utf8'), before);
+    child.kill('SIGKILL');
+    await child.done;
+    const release = acquireSettingsLock(file);
+    assert.strictEqual(JSON.parse(fs.readFileSync(lock, 'utf8')).pid, process.pid);
+    release();
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(file)), []);
+  }))],
+  ['without link(), a failed metadata write leaves no lock behind and keeps the original error', () => withSettingsFile((root, file) => withLinkError('EACCES', () => {
+    const lock = file + '.ecc.lock';
+    const originalFsync = fs.fsyncSync;
+    const expected = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    let injected = false;
+    fs.fsyncSync = function () {
+      if (fs.existsSync(lock)) { injected = true; throw expected; }
+      return originalFsync.apply(this, arguments);
+    };
+    try {
+      assert.throws(() => acquireSettingsLock(file), error => error === expected);
+    } finally { fs.fsyncSync = originalFsync; }
+    assert.ok(injected, 'the write failed after the lock was created');
+    assert.deepStrictEqual(fs.readdirSync(root), []);
+    acquireSettingsLock(file)();
+    assert.deepStrictEqual(fs.readdirSync(root), []);
+  }))],
   ['temporary cleanup failure releases the published lock and allows retry', () => withSettingsFile((_root, file) => {
     const lock = file + '.ecc.lock';
     const originalRemove = fs.rmSync;

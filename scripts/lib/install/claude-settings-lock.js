@@ -5,6 +5,10 @@ const fs = require('fs');
 const path = require('path');
 
 const INVALID_LOCK_STALE_MS = 5 * 60 * 1000;
+// link() is refused outright in some environments where the settings directory
+// is otherwise writable: Android app sandboxes (Termux) report EACCES, and
+// filesystems without hard links report EPERM, ENOTSUP, EOPNOTSUPP or ENOSYS.
+const LINK_UNSUPPORTED_CODES = new Set(['EACCES', 'EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
 const acquiredLockIdentities = new WeakMap();
 
 function sameFileIdentity(left, right) {
@@ -20,24 +24,55 @@ function sameFileIdentity(left, right) {
   return left.dev === right.dev;
 }
 
+// Create filePath exclusively and return the identity seen through its own
+// descriptor. An existing file is never touched: EEXIST reaches the caller.
+function writeExclusiveFile(filePath, content) {
+  const descriptor = fs.openSync(filePath, 'wx', 0o600);
+  let stats;
+  let complete = false;
+  try {
+    stats = fs.fstatSync(descriptor, { bigint: true });
+    fs.writeFileSync(descriptor, content);
+    fs.fsyncSync(descriptor);
+    complete = true;
+  } finally {
+    fs.closeSync(descriptor);
+    if (!complete && stats) removeOwnedFile(filePath, stats);
+  }
+  return stats;
+}
+
+// Best effort, so that a cleanup failure never hides the original write error.
+function removeOwnedFile(filePath, ownedStats) {
+  try {
+    if (sameFileIdentity(fs.lstatSync(filePath, { bigint: true }), ownedStats)) {
+      fs.rmSync(filePath, { force: true });
+    }
+  } catch (_error) {
+    // A leftover partial lock is recovered after INVALID_LOCK_STALE_MS.
+  }
+}
+
 function createSettingsLock(lockPath, label = 'Claude settings') {
   const tempPath = `${lockPath}.create-${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
-  let descriptor;
+  const content = `${JSON.stringify({
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    token: crypto.randomBytes(16).toString('hex'),
+  })}\n`;
   let ownedStats;
   try {
-    descriptor = fs.openSync(tempPath, 'wx', 0o600);
-    fs.writeFileSync(descriptor, `${JSON.stringify({
-      pid: process.pid,
-      startedAt: new Date().toISOString(),
-      token: crypto.randomBytes(16).toString('hex'),
-    })}\n`);
-    fs.fsyncSync(descriptor);
-    ownedStats = fs.fstatSync(descriptor, { bigint: true });
-    fs.closeSync(descriptor);
-    descriptor = undefined;
-    fs.linkSync(tempPath, lockPath);
+    ownedStats = writeExclusiveFile(tempPath, content);
+    try {
+      fs.linkSync(tempPath, lockPath);
+    } catch (error) {
+      if (!error || !LINK_UNSUPPORTED_CODES.has(error.code)) throw error;
+      // Exclusive creation is just as exclusive as link(), but the lock is
+      // briefly visible before its metadata is written. Contenders treat that
+      // as an invalid lock and leave it alone for INVALID_LOCK_STALE_MS.
+      ownedStats = writeExclusiveFile(lockPath, content);
+    }
   } catch (error) {
-    if (descriptor !== undefined) fs.closeSync(descriptor);
     fs.rmSync(tempPath, { force: true });
     throw error;
   }
